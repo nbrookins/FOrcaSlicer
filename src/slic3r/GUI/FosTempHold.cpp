@@ -187,6 +187,7 @@ struct HeadState
     double                restore_from = 0.; // the target that triggered `restore`; anything else is re-judged
     bool                  lag_restore = false; // `restore` is a retry right after a restore (does not extend the window)
     bool                  parked  = false; // the print parked this head (;cooldown) and has not heated it since
+    bool                  hot_change_in_pause = false; // a hot target other than the pre-pause one was seen while paused
     int                   tries   = 0;
     std::chrono::steady_clock::time_point next_try;
     std::chrono::steady_clock::time_point restored_at; // when the last restore's snapshot was taken
@@ -282,6 +283,9 @@ void run()
             if (state != "printing") {
                 was_paused = true;
                 prev_pos   = cur_pos;
+                for (int h = 0; h < kHeads; ++h)
+                    if (targets[h] && *targets[h] >= kMinActive && heads[h].last && std::abs(*targets[h] - *heads[h].last) >= kTolerance)
+                        heads[h].hot_change_in_pause = true;
                 continue;
             }
             if (was_paused) {
@@ -292,13 +296,30 @@ void run()
                         continue;
                     HeadState &hs = heads[h];
                     hs.last       = targets[h];
-                    // Only where the resume put the print's temperature back; a temperature set during the
-                    // pause (e.g. for a new spool) and parked heads are left as they are.
-                    if (hs.hold && !hs.parked && hs.replaced && std::abs(*targets[h] - *hs.replaced) < kTolerance)
-                        hs.schedule(*targets[h]);
-                    else if (hs.hold && std::abs(*targets[h] - *hs.hold) >= kTolerance)
-                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " resumed at " << *targets[h]
-                                                   << " C (hold " << *hs.hold << " C not re-applied)";
+                    const bool changed_in_pause = hs.hot_change_in_pause;
+                    hs.hot_change_in_pause      = false;
+                    if (!hs.hold || std::abs(*targets[h] - *hs.hold) < kTolerance)
+                        continue;
+                    const double t          = *targets[h];
+                    const bool   at_replaced = hs.replaced && std::abs(t - *hs.replaced) < kTolerance;
+                    hs.restore              = false;
+                    if (!changed_in_pause && at_replaced) {
+                        // The resume put the print's temperature back: re-apply the hold (not on parked heads).
+                        if (!hs.parked) {
+                            hs.schedule(t);
+                            hs.restored_at = snapshot_time;
+                        }
+                    } else if (changed_in_pause && at_replaced) {
+                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " set to the print's " << t << " C during the pause, hold released";
+                        hs.hold.reset();
+                    } else if (changed_in_pause && t >= kMinActive && t <= kMaxTemp) {
+                        // Set during the pause (e.g. for a new spool): that is the hold from now on.
+                        hs.hold   = t;
+                        hs.parked = false;
+                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " set to " << t << " C during the pause, holding that";
+                    }
+                    // Otherwise (cooled by an idle timeout, not reheated yet): the hold stays and is
+                    // re-applied when the print heats the head again.
                 }
             }
 
@@ -336,6 +357,10 @@ void run()
                 const double                target   = *targets[h];
                 const std::optional<double> previous = hs.last;
                 const Source                src      = sets ? source(h, target) : Source::User;
+                // A pending restore is for the value that triggered it; any other reading cancels it
+                // (only a newly attributed print command schedules it again).
+                if (hs.restore && std::abs(target - hs.restore_from) >= kTolerance)
+                    hs.restore = false;
                 if (!deferred)
                     hs.last = target;
                 if (deferred || !previous || std::abs(*previous - target) < kTolerance || !sets) {
@@ -376,19 +401,23 @@ void run()
                     } else if (target <= kMaxTemp) {
                         hs.hold    = target;
                         hs.restore = false;
+                        hs.parked  = false;
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " hold changed to " << target << " C";
                     }
                 } else if (started && hs.armed && *previous >= kMinActive && target >= kMinActive && target <= kMaxTemp) {
                     hs.hold     = target;
                     hs.replaced = *previous;
+                    hs.parked   = false;
                     BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " manually set to " << target
                                                << " C, holding it for this print";
                 }
 
                 // Only while the head still shows the value that triggered the restore: a later change
                 // (possibly the user's, not yet attributed) is judged first.
+                // Judged from this poll's snapshot: after slow requests for other heads it is re-judged instead.
                 if (hs.hold && hs.restore && std::abs(target - hs.restore_from) < kTolerance &&
-                    std::abs(target - *hs.hold) >= kTolerance && steady_clock::now() >= hs.next_try) {
+                    std::abs(target - *hs.hold) >= kTolerance && steady_clock::now() >= hs.next_try &&
+                    steady_clock::now() - snapshot_time < seconds(3)) {
                     std::ostringstream script;
                     script << "SET_HEATER_TEMPERATURE HEATER=" << heater_name(h) << " TARGET=" << *hs.hold;
                     const auto result = gateway->request_sync("printer.gcode.script", {{"script", script.str()}}, seconds(5));
@@ -398,7 +427,7 @@ void run()
                         hs.restore = false;
                         hs.last    = *hs.hold;
                         if (!hs.lag_restore)
-                            hs.restored_at = snapshot_time;
+                            hs.restored_at = steady_clock::now(); // the cache can lag the command, not the poll
                         hs.lag_restore = false;
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: print set head " << h + 1 << " to " << target << " C; restored "
                                                    << *hs.hold << " C";

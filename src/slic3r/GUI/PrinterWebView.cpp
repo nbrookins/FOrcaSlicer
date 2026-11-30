@@ -348,7 +348,7 @@ int fos_lan_probe(const std::string &ip, int port)
             err = ETIMEDOUT;
     }
     close(fd);
-    return err == 0 || err == ECONNREFUSED ? 1 : err == ETIMEDOUT ? 0 : -1;
+    return err == 0 || err == ECONNREFUSED ? 1 : err == ETIMEDOUT || err == EHOSTDOWN ? 0 : -1;
 }
 #endif
 } // namespace
@@ -365,8 +365,10 @@ void PrinterWebView::StartAutoConnectWhenLanReachable()
         return;
     std::vector<std::string> ips;
     for (const FosSavedDevice &dev : fos_saved_devices(*cfg))
-        if (!dev.ip.empty())
+        if (!dev.ip.empty() && !dev.sn.empty()) { // the printer AutoConnectSavedDevice() connects
             ips.push_back(dev.ip);
+            break;
+        }
     started = true;
     if (ips.empty()) {
         m_fos_autoconnect_timer.StartOnce(4000);
@@ -382,12 +384,16 @@ void PrinterWebView::StartAutoConnectWhenLanReachable()
         const auto start     = steady_clock::now();
         auto       blocked_at = start;
         bool       reachable = false;
+        bool       timed_out = false;
         while (!reachable && alive->load() && steady_clock::now() - start < minutes(2)) {
             bool blocked = false;
             for (const std::string &ip : ips) {
-                const int r = fos_lan_probe(ip, 1884);
-                reachable   = r == 1;
-                blocked     = blocked || r < 0;
+                int r = fos_lan_probe(ip, 1884);
+                if (r < 0 && timed_out) // a blocked app fails at once every time; after a timeout this is the
+                    r = 0;              // OS caching the failed address lookup
+                timed_out = timed_out || r == 0;
+                reachable = r == 1;
+                blocked   = blocked || r < 0;
                 if (reachable)
                     break;
             }
@@ -422,6 +428,7 @@ void PrinterWebView::AutoConnectSavedDevice()
     static bool   done         = false;
     static bool   in_flight    = false;
     static int    attempts     = 0;
+    static int    generation   = 0; // bumped on every attempt and when auto-connect stops
     if (done)
         return;
     AppConfig *cfg = wxGetApp().app_config;
@@ -434,6 +441,7 @@ void PrinterWebView::AutoConnectSavedDevice()
     }
     if (wxGetApp().gateway_device_connected()) {
         done = true;
+        ++generation;
         return;
     }
     const std::vector<FosSavedDevice> devices = fos_saved_devices(*cfg);
@@ -441,6 +449,7 @@ void PrinterWebView::AutoConnectSavedDevice()
     if (it == devices.end()) {
         BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: skipped, no saved LAN printer in " << cfg->config_path();
         done = true;
+        ++generation;
         return;
     }
     // Gateway requests have no timeout of their own; an attempt with no answer after 30 s is abandoned.
@@ -449,6 +458,7 @@ void PrinterWebView::AutoConnectSavedDevice()
         return;
     if (attempts >= kMaxAttempts) {
         done = true;
+        ++generation;
         BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: no answer after " << attempts << " attempts; leaving it to the user";
         return;
     }
@@ -457,8 +467,7 @@ void PrinterWebView::AutoConnectSavedDevice()
     m_fos_autoconnect_timer.StartOnce(31000); // fires only if the gateway never answers
     ++attempts;
     // Answers to an abandoned attempt arrive late; only the newest attempt may act.
-    static int generation = 0;
-    const int  gen        = ++generation;
+    const int gen = ++generation;
 
     // DHCP moves the printer; the gateway's discovery knows its current address by serial number.
     // Asked asynchronously: the UI thread must not wait on the gateway.
@@ -484,6 +493,12 @@ void PrinterWebView::AutoConnectSavedDevice()
         wxTheApp->CallAfter([this, alive, saved, ip, gateway, gen]() {
             if (gen != generation)
                 return;
+            if (done || wxGetApp().gateway_device_connected()) { // the user (or an earlier attempt) connected meanwhile
+                in_flight = false;
+                done      = true;
+                ++generation;
+                return;
+            }
             if (!alive->load()) {
                 in_flight = false;
                 return;
@@ -504,12 +519,14 @@ void PrinterWebView::AutoConnectSavedDevice()
                         return;
                     if (!failed) {
                         done = true;
+                        ++generation;
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << name << " connected";
                     } else if (attempts < kMaxAttempts && !wxGetApp().gateway_device_connected()) {
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << name << " failed (" << message << "); retrying in 3 s";
                         m_fos_autoconnect_timer.StartOnce(3000);
                     } else {
                         done = true;
+                        ++generation;
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << name << " failed: " << message << "; leaving it to the user";
                     }
                 });
