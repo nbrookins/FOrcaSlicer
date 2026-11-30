@@ -33,10 +33,12 @@ constexpr int    kHeads      = 4;
 constexpr double kMinActive  = 180.;   // below: standby / cooldown / prep targets (70-170 C on the U1)
 constexpr double kMaxTemp    = 300.;
 constexpr double kTolerance  = 0.5;
-constexpr long   kSlack      = 65536;   // file bytes around the polled positions: the cache's position and
-                                        // targets are not updated at the same instant
+// File bytes beyond the two polled positions: the cache's position and targets are not updated at the
+// same instant. Kept small: a wider window catches the print's next or previous M104 for the same value,
+// and the user's own change back to the print's temperature would be credited to the print.
+constexpr long   kSlack      = 8192;
 constexpr long   kMaxWindow  = 2097152; // larger gaps (app asleep, gateway down) are not attributed
-constexpr int    kMaxRetries = 5;
+constexpr int    kMaxRetries = 3;
 
 std::mutex                             g_mutex;
 std::weak_ptr<Gateway::GatewayService> g_gateway;
@@ -82,13 +84,12 @@ struct FileSet
     std::vector<int> heads;
 };
 
-// Tool T<n> prints on head extruder_map_table[n]; both are accepted since the table may be absent.
+// Tool T<n> prints on head extruder_map_table[n] (n itself when the table has no entry for it).
 std::vector<int> heads_for_tool(int tool, const json *map)
 {
-    std::vector<int> out{tool};
     if (map != nullptr && map->is_array() && tool >= 0 && size_t(tool) < map->size() && (*map)[tool].is_number_integer())
-        out.push_back((*map)[tool].get<int>());
-    return out;
+        return {(*map)[tool].get<int>()};
+    return {tool};
 }
 
 std::vector<FileSet> parse_sets(const std::string &text, bool skip_first_line, const json *map)
@@ -164,6 +165,8 @@ std::optional<std::string> fetch_range(const std::string &ip, const std::string 
         .on_complete([&](std::string body, unsigned status) {
             if (status == 206)
                 out = std::move(body);
+            else if (status == 200 && size_t(from) < body.size()) // range covers the whole (small) file
+                out = body.substr(size_t(from), size_t(to - from + 1));
         })
         .on_error([&](std::string, std::string error, unsigned status) {
             BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: cannot read " << filename << " (" << status << " " << error << ")";
@@ -186,13 +189,13 @@ struct HeadState
 void run()
 {
     using namespace std::chrono;
-    std::string                   filename, printer_ip;
+    std::string                   filename;
     std::optional<long>           prev_pos;
     std::array<HeadState, kHeads> heads;
+    steady_clock::time_point      fetch_retry_at;
 
     auto reset = [&]() {
         filename.clear();
-        printer_ip.clear();
         prev_pos.reset();
         heads = {};
     };
@@ -203,7 +206,8 @@ void run()
         if (g_stop.load())
             break;
         try {
-            // Holds survive gateway blips; they end with the print, a new file, or another printer.
+            // Holds survive gateway blips and the printer's DHCP moves; they end with the print, a new
+            // file, or the same file starting over.
             const std::shared_ptr<Gateway::GatewayService> gateway = current_gateway();
             if (!gateway || !gateway->is_connected())
                 continue;
@@ -233,16 +237,18 @@ void run()
             const std::optional<double> pos = sd != nullptr ? child_number(*sd, "file_position") : std::nullopt;
             if (ip.empty() || name.empty() || map == nullptr || !pos) // map table: Snapmaker U1 only
                 continue;
-            if (name != filename || ip != printer_ip) {
+            const long cur_pos = long(*pos);
+            if (name != filename || (prev_pos && cur_pos < *prev_pos)) {
                 reset();
-                filename   = name;
-                printer_ip = ip;
+                filename = name;
                 BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: watching " << name;
             }
-            const json *info  = child(*stats, "info");
-            const auto  layer = info != nullptr ? child_number(*info, "current_layer") : std::nullopt;
-            const bool  started = !layer || *layer >= 1; // the printer's start macros heat heads on their own
-            const long  cur_pos = long(*pos);
+            if (steady_clock::now() < fetch_retry_at)
+                continue;
+            const json *info    = child(*stats, "info");
+            const auto  layer   = info != nullptr ? child_number(*info, "current_layer") : std::nullopt;
+            const bool  started = layer && *layer >= 1; // the printer's start macros heat heads on their own
+            const bool  printing = state == "printing";  // paused: purges and user tweaks are neither held nor releases
 
             std::array<std::optional<double>, kHeads> targets;
             bool                                      any_change = false;
@@ -260,8 +266,11 @@ void run()
                 const long to   = std::max(*prev_pos, cur_pos) + kSlack;
                 if (to - from <= kMaxWindow) {
                     const std::optional<std::string> text = fetch_range(ip, name, from, to);
-                    if (!text)
-                        continue; // keep prev_pos and the last targets: retried with a wider window next poll
+                    if (!text) {
+                        // keep prev_pos and the last targets: retried with a wider window
+                        fetch_retry_at = steady_clock::now() + seconds(10);
+                        continue;
+                    }
                     sets = parse_sets(*text, from > 0, map);
                 }
             }
@@ -292,16 +301,16 @@ void run()
                         }
                     } else
                         hs.restore = false; // parked / cooled by the print: leave it until it heats again
+                } else if (hs.hold && std::abs(target - *hs.hold) < kTolerance) {
+                    hs.restore = false; // our own restore (or the user re-entering the hold)
+                } else if (!printing) {
+                    // paused: leave holds alone
                 } else if (hs.hold) {
-                    // Not from the print file: the touchscreen, the Device page, or our own restore.
-                    if (std::abs(target - *hs.hold) < kTolerance) {
+                    // Not from the print file: the touchscreen or the Device page.
+                    if (target < kMinActive) {
+                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " set to " << target << " C, hold released";
+                        hs.hold.reset();
                         hs.restore = false;
-                    } else if (target < kMinActive) {
-                        if (state == "printing") {
-                            BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " set to " << target << " C, hold released";
-                            hs.hold.reset();
-                            hs.restore = false;
-                        }
                     } else if (hs.replaced && std::abs(target - *hs.replaced) < kTolerance) {
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " set back to the print's " << target << " C, hold released";
                         hs.hold.reset();
@@ -323,7 +332,10 @@ void run()
                     script << "SET_HEATER_TEMPERATURE HEATER=" << heater_name(h) << " TARGET=" << *hs.hold;
                     const auto result = gateway->request_sync("printer.gcode.script", {{"script", script.str()}}, seconds(5));
                     if (!result.error) {
+                        // The print may overwrite this within the same tool change (preheat M104, then
+                        // M104 again after T<n>); the next poll then sees that as a change and restores again.
                         hs.restore = false;
+                        hs.last    = *hs.hold;
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: print set head " << h + 1 << " to " << target << " C; restored "
                                                    << *hs.hold << " C";
                     } else if (++hs.tries >= kMaxRetries) {

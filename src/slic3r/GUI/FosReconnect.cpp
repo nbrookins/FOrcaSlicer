@@ -24,6 +24,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -157,6 +158,11 @@ void sweep_local_network(const std::string &ip)
         return;
     for (ifaddrs *i = ifs; i != nullptr; i = i->ifa_next) {
         if (i->ifa_addr == nullptr || i->ifa_netmask == nullptr || i->ifa_addr->sa_family != AF_INET)
+            continue;
+        // A physical LAN only: VPNs (utun/ipsec/ppp, point-to-point) can carry the same private range.
+        const std::string ifname = i->ifa_name != nullptr ? i->ifa_name : "";
+        if ((i->ifa_flags & IFF_UP) == 0 || (i->ifa_flags & IFF_BROADCAST) == 0 || (i->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) != 0 ||
+            ifname.rfind("utun", 0) == 0 || ifname.rfind("ipsec", 0) == 0 || ifname.rfind("ppp", 0) == 0)
             continue;
         const uint32_t a = ntohl(reinterpret_cast<sockaddr_in *>(i->ifa_addr)->sin_addr.s_addr);
         const uint32_t m = ntohl(reinterpret_cast<sockaddr_in *>(i->ifa_netmask)->sin_addr.s_addr);
