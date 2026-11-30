@@ -40,6 +40,7 @@ using json = nlohmann::json;
 std::mutex                             g_mutex;
 std::weak_ptr<Gateway::GatewayService> g_gateway;
 std::atomic<bool>                      g_stop{false};
+std::atomic<bool>                      g_running{false};
 
 #ifndef _WIN32
 constexpr int kMqttPort  = 1884; // the U1's LAN connection port
@@ -168,7 +169,11 @@ void sweep_local_network(const std::string &ip)
     freeifaddrs(ifs);
     if (mask == 0)
         return;
-    const uint32_t hosts = std::min<uint32_t>(~mask - 1, kMaxHosts);
+    if (~mask + 1 > uint32_t(kMaxHosts)) { // larger than a /22: the /22 around the saved address
+        mask = ~uint32_t(kMaxHosts - 1);
+        net  = ntohl(target.s_addr) & mask;
+    }
+    const uint32_t hosts = ~mask - 1;
     for (uint32_t first = 1; first <= hosts && !g_stop.load(); first += kBatch) {
         std::vector<int> fds;
         for (uint32_t h = first; h < first + kBatch && h <= hosts; ++h) {
@@ -215,8 +220,14 @@ void run()
             const auto devices = list.value.find("devices");
             if (devices == list.value.end() || !devices->is_array())
                 continue;
+            // Only the printer the gateway is set to, never another saved one.
+            std::string current_sn = json_string(list.value, "currentDeviceSn");
+            if (current_sn.empty())
+                current_sn = json_string(current.value, "sn");
+            if (current_sn.empty())
+                continue;
             for (const json &dev : *devices) {
-                if (json_string(dev, "type") != "LAN" || !json_true(dev, "unresponsive"))
+                if (json_string(dev, "sn") != current_sn || json_string(dev, "type") != "LAN" || !json_true(dev, "unresponsive"))
                     continue;
                 const std::string sn = json_string(dev, "sn"), mac = json_string(dev, "mac"), saved_ip = json_string(dev, "ip");
                 if (sn.empty() || mac.empty() || steady_clock::now() < next_connect)
@@ -270,11 +281,20 @@ void FosReconnect::start(std::shared_ptr<Gateway::GatewayService> gateway)
     if (started || (cfg != nullptr && cfg->has("fos_auto_reconnect") && !cfg->get_bool("fos_auto_reconnect")))
         return;
     started = true;
-    std::thread(run).detach();
+    g_running.store(true);
+    std::thread([] {
+        run();
+        g_running.store(false);
+    }).detach();
 #endif
 }
 
-void FosReconnect::stop() { g_stop.store(true); }
+void FosReconnect::stop()
+{
+    g_stop.store(true);
+    for (int i = 0; i < 60 && g_running.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+}
 
 } // namespace GUI
 } // namespace Slic3r

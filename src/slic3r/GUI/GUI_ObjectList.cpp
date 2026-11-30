@@ -1243,10 +1243,11 @@ void ObjectList::update_filament_in_config(const wxDataViewItem& item)
         // sparse and solid infill) follow it, like right-click "Change filament". A different filament
         // for one feature stays available in the item's Multimaterial settings. "Default" on a part means
         // following its object.
-        if (extruder < 1 && (item_type & itVolume))
+        if (extruder < 1 && (item_type & itVolume)) {
             for (const char *key : FOS_OBJECT_FILAMENT_GROUP)
                 m_config->erase(key);
-        else
+            m_config->erase("extruder");
+        } else
             unify_object_filaments(*m_config, filament);
         if (item_type & itObject) {
             make_parts_follow_object_filament(m_objects_model->GetIdByItem(item), filament);

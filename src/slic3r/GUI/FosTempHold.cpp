@@ -8,6 +8,7 @@
 #include <boost/log/trivial.hpp>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -28,16 +29,19 @@ namespace {
 
 using json = nlohmann::json;
 
-constexpr int    kHeads       = 4;
-constexpr double kMinActive   = 180.;    // below: standby / prep targets of the U1 start macros (70-170 C)
-constexpr double kMaxTemp     = 300.;
-constexpr double kTolerance   = 0.5;
-constexpr long   kFooterBytes = 1048576; // the config block sits in the file's last 1 MiB (Moonraker reads the same)
-constexpr int    kFetchTries  = 3;
+constexpr int    kHeads      = 4;
+constexpr double kMinActive  = 180.;   // below: standby / cooldown / prep targets (70-170 C on the U1)
+constexpr double kMaxTemp    = 300.;
+constexpr double kTolerance  = 0.5;
+constexpr long   kSlack      = 65536;   // file bytes around the polled positions: the cache's position and
+                                        // targets are not updated at the same instant
+constexpr long   kMaxWindow  = 2097152; // larger gaps (app asleep, gateway down) are not attributed
+constexpr int    kMaxRetries = 5;
 
-std::mutex                               g_mutex;
-std::weak_ptr<Gateway::GatewayService>   g_gateway;
-std::atomic<bool>                        g_stop{false};
+std::mutex                             g_mutex;
+std::weak_ptr<Gateway::GatewayService> g_gateway;
+std::atomic<bool>                      g_stop{false};
+std::atomic<bool>                      g_running{false};
 
 std::shared_ptr<Gateway::GatewayService> current_gateway()
 {
@@ -64,30 +68,83 @@ std::optional<double> child_number(const json &obj, const char *key)
     const json *v = child(obj, key);
     return v != nullptr && v->is_number() ? std::optional<double>(v->get<double>()) : std::nullopt;
 }
-
-std::vector<double> parse_list(const std::string &footer, const std::string &key)
+bool child_true(const json &obj, const char *key)
 {
-    std::vector<double> out;
-    const std::string   tag = "\n; " + key + " = ";
-    const size_t        pos = footer.rfind(tag);
-    if (pos == std::string::npos)
-        return out;
-    const size_t       start = pos + tag.size();
-    std::istringstream in(footer.substr(start, footer.find('\n', start) - start));
-    for (std::string item; std::getline(in, item, ',');)
-        out.push_back(std::atof(item.c_str()));
+    const json *v = child(obj, key);
+    return v != nullptr && ((v->is_boolean() && v->get<bool>()) || (v->is_number() && v->get<double>() != 0.));
+}
+
+// A nozzle temperature command in the print file. `heads` empty = any head (M104 without T and no tool
+// change seen before it in the window).
+struct FileSet
+{
+    double           target;
+    std::vector<int> heads;
+};
+
+// Tool T<n> prints on head extruder_map_table[n]; both are accepted since the table may be absent.
+std::vector<int> heads_for_tool(int tool, const json *map)
+{
+    std::vector<int> out{tool};
+    if (map != nullptr && map->is_array() && tool >= 0 && size_t(tool) < map->size() && (*map)[tool].is_number_integer())
+        out.push_back((*map)[tool].get<int>());
     return out;
 }
 
-// Per-filament temperatures the print file itself sets: printing, first layer, idle, prime-tower interface,
-// and printing + standby delta. Filament i prints on head extruder_map_table[i].
-struct FileTemps
+std::vector<FileSet> parse_sets(const std::string &text, bool skip_first_line, const json *map)
 {
-    std::vector<std::vector<double>> per_filament;
-    bool                             calibration = false;
-};
+    std::vector<FileSet> out;
+    std::optional<int>   tool;
+    std::istringstream   in(text);
+    std::string          line;
+    if (skip_first_line)
+        std::getline(in, line);
+    while (std::getline(in, line)) {
+        line = line.substr(0, line.find(';'));
+        std::istringstream       words(line);
+        std::vector<std::string> w;
+        for (std::string s; words >> s;)
+            w.push_back(s);
+        if (w.empty())
+            continue;
+        if (w.size() == 1 && w[0].size() > 1 && (w[0][0] == 'T' || w[0][0] == 't') &&
+            std::all_of(w[0].begin() + 1, w[0].end(), [](char c) { return c >= '0' && c <= '9'; })) {
+            tool = std::atoi(w[0].c_str() + 1);
+            continue;
+        }
+        if (w[0] == "M104" || w[0] == "M109") {
+            std::optional<double> s;
+            std::optional<int>    t;
+            for (size_t i = 1; i < w.size(); ++i)
+                if (w[i].size() > 1 && (w[i][0] == 'S' || w[i][0] == 's'))
+                    s = std::atof(w[i].c_str() + 1);
+                else if (w[i].size() > 1 && (w[i][0] == 'T' || w[i][0] == 't'))
+                    t = std::atoi(w[i].c_str() + 1);
+            if (!s)
+                continue;
+            if (t)
+                out.push_back({*s, heads_for_tool(*t, map)});
+            else
+                out.push_back({*s, tool ? heads_for_tool(*tool, map) : std::vector<int>{}});
+        } else if (w[0] == "SET_HEATER_TEMPERATURE") {
+            std::optional<double> target;
+            int                   head = -1;
+            for (size_t i = 1; i < w.size(); ++i) {
+                if (w[i].rfind("HEATER=extruder", 0) == 0) {
+                    const std::string n = w[i].substr(15);
+                    head                = n.empty() ? 0 : std::atoi(n.c_str());
+                } else if (w[i].rfind("TARGET=", 0) == 0)
+                    target = std::atof(w[i].c_str() + 7);
+            }
+            if (target && head >= 0)
+                out.push_back({*target, {head}});
+        }
+    }
+    return out;
+}
 
-std::optional<FileTemps> fetch_file_temps(const std::string &ip, const std::string &filename)
+// Bytes [from, to] of the printing file, or nullopt.
+std::optional<std::string> fetch_range(const std::string &ip, const std::string &filename, long from, long to)
 {
     std::string path;
     for (size_t start = 0; start <= filename.size();) {
@@ -97,77 +154,46 @@ std::optional<FileTemps> fetch_file_temps(const std::string &ip, const std::stri
             break;
         start = slash + 1;
     }
-    std::string footer;
-    bool        ok = false;
+    std::optional<std::string> out;
     Http::get("http://" + ip + ":7125/server/files/gcodes/" + path)
-        .header("Range", "bytes=-" + std::to_string(kFooterBytes))
-        .size_limit(2 * kFooterBytes)
-        .timeout_max(20)
+        .header("Range", "bytes=" + std::to_string(from) + "-" + std::to_string(to))
+        .size_limit(2 * kMaxWindow)
+        .timeout_connect(3)
+        .timeout_max(10)
+        .on_progress([](Http::Progress, bool &cancel) { cancel = g_stop.load(); })
         .on_complete([&](std::string body, unsigned status) {
-            ok     = status == 206 || (status == 200 && body.size() <= size_t(2 * kFooterBytes));
-            footer = std::move(body);
+            if (status == 206)
+                out = std::move(body);
         })
         .on_error([&](std::string, std::string error, unsigned status) {
             BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: cannot read " << filename << " (" << status << " " << error << ")";
         })
         .perform_sync();
-    if (!ok)
-        return std::nullopt;
-    const std::vector<double> print = parse_list(footer, "nozzle_temperature");
-    if (print.empty())
-        return std::nullopt;
-    const std::vector<double> first     = parse_list(footer, "nozzle_temperature_initial_layer");
-    const std::vector<double> idle      = parse_list(footer, "idle_temperature");
-    const std::vector<double> interface = parse_list(footer, "filament_tower_interface_print_temp");
-    const std::vector<double> delta     = parse_list(footer, "standby_temperature_delta");
-    FileTemps out;
-    out.per_filament.resize(print.size());
-    for (size_t f = 0; f < print.size(); ++f) {
-        auto &t = out.per_filament[f];
-        t.push_back(print[f]);
-        if (f < first.size())
-            t.push_back(first[f]);
-        if (f < idle.size())
-            t.push_back(idle[f]);
-        if (f < interface.size())
-            t.push_back(interface[f]);
-        if (!delta.empty())
-            for (double base : {print[f], f < first.size() ? first[f] : print[f]})
-                t.push_back(base + delta.front());
-    }
-    // A temperature tower changes temperatures on purpose; never hold during one.
-    out.calibration = footer.find("\n; calib_mode") != std::string::npos || footer.find("Temperature tower") != std::string::npos;
     return out;
-}
-
-bool contains(const std::vector<double> &values, double value)
-{
-    for (double v : values)
-        if (std::abs(v - value) < kTolerance)
-            return true;
-    return false;
 }
 
 struct HeadState
 {
-    std::optional<double> last;      // last seen target
-    bool                  armed = false; // seen at a file temperature during this print
-    std::optional<double> hold;      // the user's temperature
-    std::optional<double> replaced;  // the file temperature the hold last replaced
+    std::optional<double> last;           // last seen target
+    bool                  armed = false;  // the print has set this head to a printing temperature
+    std::optional<double> hold;           // the user's temperature
+    std::optional<double> replaced;       // the print's temperature the hold last replaced
+    bool                  restore = false; // the print overwrote the hold; re-apply it
+    int                   tries   = 0;
+    std::chrono::steady_clock::time_point next_try;
 };
 
 void run()
 {
     using namespace std::chrono;
-    std::string                       filename;
-    std::optional<FileTemps>          file;
-    int                               fetch_failures = 0;
-    std::array<HeadState, kHeads>     heads;
+    std::string                   filename, printer_ip;
+    std::optional<long>           prev_pos;
+    std::array<HeadState, kHeads> heads;
 
     auto reset = [&]() {
         filename.clear();
-        file.reset();
-        fetch_failures = 0;
+        printer_ip.clear();
+        prev_pos.reset();
         heads = {};
     };
 
@@ -177,112 +203,137 @@ void run()
         if (g_stop.load())
             break;
         try {
+            // Holds survive gateway blips; they end with the print, a new file, or another printer.
             const std::shared_ptr<Gateway::GatewayService> gateway = current_gateway();
-            if (!gateway || !gateway->is_connected()) {
-                reset();
+            if (!gateway || !gateway->is_connected())
                 continue;
-            }
             const Gateway::GatewayService::ApiResult snapshot = gateway->get_device();
             if (snapshot.error)
                 continue;
             const json *data = child(snapshot.value, "data");
             if (data == nullptr)
                 data = &snapshot.value;
-            const json *objects = child(*data, "objects");
-            const json *stats   = objects != nullptr ? child(*objects, "print_stats") : nullptr;
+            const json *connection = child(*data, "connection");
+            const json *objects    = child(*data, "objects");
+            if (connection == nullptr || objects == nullptr || !child_true(*connection, "connected"))
+                continue; // printer link down: keep the holds
+            const json       *stats = child(*objects, "print_stats");
             const std::string state = stats != nullptr ? child_string(*stats, "state") : std::string();
+            const std::string ip    = child_string(*connection, "ip");
+            const std::string name  = stats != nullptr ? child_string(*stats, "filename") : std::string();
             if (state != "printing" && state != "paused") {
                 if (!filename.empty())
                     BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: print ended, manual head temperatures released";
                 reset();
                 continue;
             }
-            const json       *connection = child(*data, "connection");
-            const std::string ip         = connection != nullptr ? child_string(*connection, "ip") : std::string();
-            const std::string name       = child_string(*stats, "filename");
-            if (ip.empty() || name.empty())
-                continue;
-            if (name != filename) {
-                reset();
-                filename = name;
-            }
-            if (!file) {
-                if (fetch_failures >= kFetchTries)
-                    continue;
-                file = fetch_file_temps(ip, name);
-                if (!file) {
-                    if (++fetch_failures == kFetchTries)
-                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: no temperatures in " << name << ", not watching this print";
-                    continue;
-                }
-                BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: watching " << name << (file->calibration ? " (calibration print, holds off)" : "");
-            }
-            if (file->calibration)
-                continue;
-
-            // Head -> file temperatures, from the current filament mapping.
-            std::array<std::vector<double>, kHeads> head_temps;
             const json *task = child(*objects, "print_task_config");
             const json *map  = task != nullptr ? child(*task, "extruder_map_table") : nullptr;
-            for (size_t f = 0; f < file->per_filament.size(); ++f) {
-                int head = int(f);
-                if (map != nullptr && map->is_array() && f < map->size() && (*map)[f].is_number_integer())
-                    head = (*map)[f].get<int>();
-                if (head >= 0 && head < kHeads)
-                    head_temps[head].insert(head_temps[head].end(), file->per_filament[f].begin(), file->per_filament[f].end());
+            const json *sd   = child(*objects, "virtual_sdcard");
+            const std::optional<double> pos = sd != nullptr ? child_number(*sd, "file_position") : std::nullopt;
+            if (ip.empty() || name.empty() || map == nullptr || !pos) // map table: Snapmaker U1 only
+                continue;
+            if (name != filename || ip != printer_ip) {
+                reset();
+                filename   = name;
+                printer_ip = ip;
+                BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: watching " << name;
             }
+            const json *info  = child(*stats, "info");
+            const auto  layer = info != nullptr ? child_number(*info, "current_layer") : std::nullopt;
+            const bool  started = !layer || *layer >= 1; // the printer's start macros heat heads on their own
+            const long  cur_pos = long(*pos);
 
+            std::array<std::optional<double>, kHeads> targets;
+            bool                                      any_change = false;
             for (int h = 0; h < kHeads; ++h) {
                 const json *heater = child(*objects, heater_name(h));
-                const std::optional<double> target = heater != nullptr ? child_number(*heater, "target") : std::nullopt;
-                if (!target)
-                    continue;
-                HeadState  &hs        = heads[h];
-                const bool  file_temp = *target >= kMinActive && contains(head_temps[h], *target);
-                const bool  changed   = !hs.last || std::abs(*hs.last - *target) >= kTolerance;
-                const std::optional<double> previous = hs.last;
-                hs.last = *target;
-                if (file_temp)
-                    hs.armed = true;
-                if (!changed)
-                    continue;
+                targets[h]         = heater != nullptr ? child_number(*heater, "target") : std::nullopt;
+                if (targets[h] && heads[h].last && std::abs(*heads[h].last - *targets[h]) >= kTolerance)
+                    any_change = true;
+            }
 
-                if (hs.hold) {
-                    if (*target < kTolerance) { // heater switched off: release
-                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " switched off, hold released";
-                        hs.hold.reset();
-                        continue;
-                    }
-                    if (file_temp && previous && std::abs(*previous - *hs.hold) < kTolerance && hs.replaced &&
-                        std::abs(*target - *hs.replaced) < kTolerance) {
-                        // Straight from the held value back to the value it replaced: the user undid it.
-                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " set back to " << *target << " C, hold released";
-                        hs.hold.reset();
-                        continue;
-                    }
-                    if (file_temp) {
-                        hs.replaced = *target;
-                        std::ostringstream script;
-                        script << "SET_HEATER_TEMPERATURE HEATER=" << heater_name(h) << " TARGET=" << *hs.hold;
-                        const auto result = gateway->request_sync("printer.gcode.script", {{"script", script.str()}}, seconds(10));
-                        hs.last = *hs.hold;
-                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: print set head " << h + 1 << " to " << *target << " C; restored "
-                                                   << *hs.hold << " C" << (result.error ? " (failed: " + result.error.message + ")" : "");
-                        continue;
-                    }
-                }
-                // A new manual temperature: only while printing, on an armed head that was at a file (or held)
-                // temperature, to a hot value the file never uses.
-                const bool from_printing = previous && *previous >= kMinActive &&
-                                           (contains(head_temps[h], *previous) || (hs.hold && std::abs(*previous - *hs.hold) < kTolerance));
-                if (state == "printing" && hs.armed && from_printing && *target >= kMinActive && *target <= kMaxTemp && !file_temp) {
-                    if (!hs.hold)
-                        hs.replaced = *previous;
-                    hs.hold = *target;
-                    BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " manually set to " << *target
-                                               << " C, holding it for this print";
+            // What the print itself set between the previous poll and now.
+            std::optional<std::vector<FileSet>> sets;
+            if (any_change && prev_pos) {
+                const long from = std::max(0L, std::min(*prev_pos, cur_pos) - kSlack);
+                const long to   = std::max(*prev_pos, cur_pos) + kSlack;
+                if (to - from <= kMaxWindow) {
+                    const std::optional<std::string> text = fetch_range(ip, name, from, to);
+                    if (!text)
+                        continue; // keep prev_pos and the last targets: retried with a wider window next poll
+                    sets = parse_sets(*text, from > 0, map);
                 }
             }
+            auto print_set = [&](int h, double t) {
+                for (const FileSet &s : *sets)
+                    if (std::abs(s.target - t) < kTolerance && (s.heads.empty() || std::find(s.heads.begin(), s.heads.end(), h) != s.heads.end()))
+                        return true;
+                return false;
+            };
+
+            for (int h = 0; h < kHeads; ++h) {
+                if (!targets[h])
+                    continue;
+                HeadState                  &hs       = heads[h];
+                const double                target   = *targets[h];
+                const std::optional<double> previous = hs.last;
+                hs.last                              = target;
+                if (!previous || std::abs(*previous - target) < kTolerance || !sets) {
+                    // unchanged, or a change that cannot be attributed (first poll, too large a gap)
+                } else if (print_set(h, target)) {
+                    if (target >= kMinActive) {
+                        hs.armed = true;
+                        if (hs.hold && std::abs(target - *hs.hold) >= kTolerance) {
+                            hs.replaced = target;
+                            hs.restore  = true;
+                            hs.tries    = 0;
+                            hs.next_try = steady_clock::now();
+                        }
+                    } else
+                        hs.restore = false; // parked / cooled by the print: leave it until it heats again
+                } else if (hs.hold) {
+                    // Not from the print file: the touchscreen, the Device page, or our own restore.
+                    if (std::abs(target - *hs.hold) < kTolerance) {
+                        hs.restore = false;
+                    } else if (target < kMinActive) {
+                        if (state == "printing") {
+                            BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " set to " << target << " C, hold released";
+                            hs.hold.reset();
+                            hs.restore = false;
+                        }
+                    } else if (hs.replaced && std::abs(target - *hs.replaced) < kTolerance) {
+                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " set back to the print's " << target << " C, hold released";
+                        hs.hold.reset();
+                        hs.restore = false;
+                    } else if (target <= kMaxTemp) {
+                        hs.hold    = target;
+                        hs.restore = false;
+                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " hold changed to " << target << " C";
+                    }
+                } else if (started && hs.armed && *previous >= kMinActive && target >= kMinActive && target <= kMaxTemp) {
+                    hs.hold     = target;
+                    hs.replaced = *previous;
+                    BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " manually set to " << target
+                                               << " C, holding it for this print";
+                }
+
+                if (hs.hold && hs.restore && std::abs(target - *hs.hold) >= kTolerance && steady_clock::now() >= hs.next_try) {
+                    std::ostringstream script;
+                    script << "SET_HEATER_TEMPERATURE HEATER=" << heater_name(h) << " TARGET=" << *hs.hold;
+                    const auto result = gateway->request_sync("printer.gcode.script", {{"script", script.str()}}, seconds(5));
+                    if (!result.error) {
+                        hs.restore = false;
+                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: print set head " << h + 1 << " to " << target << " C; restored "
+                                                   << *hs.hold << " C";
+                    } else if (++hs.tries >= kMaxRetries) {
+                        hs.restore = false;
+                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: cannot restore head " << h + 1 << " (" << result.error.message << "), giving up";
+                    } else
+                        hs.next_try = steady_clock::now() + seconds(5);
+                }
+            }
+            prev_pos = cur_pos;
         } catch (const std::exception &e) {
             BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: " << e.what();
         }
@@ -304,10 +355,19 @@ void FosTempHold::start(std::shared_ptr<Gateway::GatewayService> gateway)
     if (started || (cfg != nullptr && cfg->has("fos_hold_manual_temps") && !cfg->get_bool("fos_hold_manual_temps")))
         return;
     started = true;
-    std::thread(run).detach();
+    g_running.store(true);
+    std::thread([] {
+        run();
+        g_running.store(false);
+    }).detach();
 }
 
-void FosTempHold::stop() { g_stop.store(true); }
+void FosTempHold::stop()
+{
+    g_stop.store(true);
+    for (int i = 0; i < 60 && g_running.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+}
 
 } // namespace GUI
 } // namespace Slic3r
