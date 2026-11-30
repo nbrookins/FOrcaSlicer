@@ -285,7 +285,8 @@ void PrinterWebView::OnLoaded(wxWebViewEvent &evt)
     BOOST_LOG_TRIVIAL(warning) << "[FLUTTER_FLOW] [webview] [navigation_loaded] view=device url=" << evt.GetURL().ToUTF8().data();
     SendAPIKey();
 #ifndef __APPLE__
-    AutoConnectSavedDevice();
+    if (wxGetApp().is_gateway_url(evt.GetURL()) || evt.GetURL().find("/web/flutter_web/") != wxString::npos)
+        AutoConnectSavedDevice();
 #endif
 }
 
@@ -325,16 +326,17 @@ std::vector<FosSavedDevice> fos_saved_devices(AppConfig &cfg)
 // True once macOS lets this app reach `ip` (connected, or actively refused). While Local Network
 // access is still unanswered or denied, connect() fails at once with EHOSTUNREACH; a printer that
 // is off just times out. The first attempt is also what makes macOS show its permission prompt.
-bool fos_lan_reachable(const std::string &ip, int port)
+// 1: reachable; 0: timed out (nothing at that address); -1: blocked (Local Network access pending/denied).
+int fos_lan_probe(const std::string &ip, int port)
 {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port   = htons(port);
     if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1)
-        return true;
+        return 1;
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
-        return false;
+        return -1;
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     int err = connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0 ? 0 : errno;
     if (err == EINPROGRESS) {
@@ -346,7 +348,7 @@ bool fos_lan_reachable(const std::string &ip, int port)
             err = ETIMEDOUT;
     }
     close(fd);
-    return err == 0 || err == ECONNREFUSED;
+    return err == 0 || err == ECONNREFUSED ? 1 : err == ETIMEDOUT ? 0 : -1;
 }
 #endif
 } // namespace
@@ -374,14 +376,25 @@ void PrinterWebView::StartAutoConnectWhenLanReachable()
     std::shared_ptr<std::atomic<bool>> alive = m_fos_alive;
     std::thread([this, alive, ips]() {
         using namespace std::chrono;
-        // The saved address may simply be vacant after a DHCP move; after a short wait the gateway's
-        // discovered address is tried anyway.
-        const auto deadline  = steady_clock::now() + seconds(20);
+        // Wait while macOS still blocks LAN access (up to 2 minutes for the user to answer its prompt).
+        // A saved address that just times out is probably vacant after a DHCP move: after 20 s of that,
+        // the gateway's discovered address is tried.
+        const auto start     = steady_clock::now();
+        auto       blocked_at = start;
         bool       reachable = false;
-        while (!reachable && alive->load() && steady_clock::now() < deadline) {
-            for (const std::string &ip : ips)
-                if ((reachable = fos_lan_reachable(ip, 1884)))
+        while (!reachable && alive->load() && steady_clock::now() - start < minutes(2)) {
+            bool blocked = false;
+            for (const std::string &ip : ips) {
+                const int r = fos_lan_probe(ip, 1884);
+                reachable   = r == 1;
+                blocked     = blocked || r < 0;
+                if (reachable)
                     break;
+            }
+            if (blocked)
+                blocked_at = steady_clock::now();
+            else if (!reachable && steady_clock::now() - blocked_at > seconds(20))
+                break;
             if (!reachable)
                 std::this_thread::sleep_for(seconds(2));
         }
@@ -434,16 +447,24 @@ void PrinterWebView::AutoConnectSavedDevice()
     static std::chrono::steady_clock::time_point in_flight_since;
     if (in_flight && std::chrono::steady_clock::now() - in_flight_since < std::chrono::seconds(30))
         return;
+    if (attempts >= kMaxAttempts) {
+        done = true;
+        BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: no answer after " << attempts << " attempts; leaving it to the user";
+        return;
+    }
     in_flight       = true;
     in_flight_since = std::chrono::steady_clock::now();
     m_fos_autoconnect_timer.StartOnce(31000); // fires only if the gateway never answers
     ++attempts;
+    // Answers to an abandoned attempt arrive late; only the newest attempt may act.
+    static int generation = 0;
+    const int  gen        = ++generation;
 
     // DHCP moves the printer; the gateway's discovery knows its current address by serial number.
     // Asked asynchronously: the UI thread must not wait on the gateway.
     const FosSavedDevice               saved = *it;
     std::shared_ptr<std::atomic<bool>> alive = m_fos_alive;
-    gateway->request("query.device.list", nlohmann::json::object(), [this, alive, saved, gateway](Gateway::GatewayError error, const nlohmann::json &value) {
+    gateway->request("query.device.list", nlohmann::json::object(), [this, alive, saved, gateway, gen](Gateway::GatewayError error, const nlohmann::json &value) {
         auto str = [](const nlohmann::json &obj, const char *key) {
             const auto v = obj.find(key);
             return v != obj.end() && v->is_string() ? v->get<std::string>() : std::string();
@@ -460,7 +481,9 @@ void PrinterWebView::AutoConnectSavedDevice()
         } catch (const std::exception &e) {
             BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: bad device list: " << e.what();
         }
-        wxTheApp->CallAfter([this, alive, saved, ip, gateway]() {
+        wxTheApp->CallAfter([this, alive, saved, ip, gateway, gen]() {
+            if (gen != generation)
+                return;
             if (!alive->load()) {
                 in_flight = false;
                 return;
@@ -470,10 +493,12 @@ void PrinterWebView::AutoConnectSavedDevice()
             BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: connecting " << saved.name << " (" << ip << "), attempt " << attempts;
             const std::string name = saved.name;
             gateway->request("action.device.connect", {{"type", "LAN"}, {"sn", saved.sn}, {"ip", ip}},
-                             [this, alive, name](Gateway::GatewayError error, const nlohmann::json &) {
+                             [this, alive, name, gen](Gateway::GatewayError error, const nlohmann::json &) {
                 const bool        failed  = static_cast<bool>(error);
                 const std::string message = failed ? error.message : std::string();
-                wxTheApp->CallAfter([this, alive, name, failed, message]() {
+                wxTheApp->CallAfter([this, alive, name, failed, message, gen]() {
+                    if (gen != generation)
+                        return;
                     in_flight = false;
                     if (!alive->load())
                         return;

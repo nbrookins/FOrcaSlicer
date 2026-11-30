@@ -120,7 +120,7 @@ void ResizeFilamentColours(ConfigOptionStrings *colours, size_t n)
     if (colours == nullptr)
         return;
     if (colours->values.empty())
-        colours->values.assign(n, "#FFFFFF");
+        colours->values.assign(n, "#26A69A");
     else
         colours->resize(n);
 }

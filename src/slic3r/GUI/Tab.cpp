@@ -3476,7 +3476,6 @@ void TabPrint::build()
                 slot_ohs->append_single_option_line("overhang_2_4_speed", "speed_settings_overhang_speed#slow-down-for-overhang");
                 slot_ohs->append_single_option_line("overhang_3_4_speed", "speed_settings_overhang_speed#slow-down-for-overhang");
                 slot_ohs->append_single_option_line("overhang_4_4_speed", "speed_settings_overhang_speed#slow-down-for-overhang");
-                slot_ohs->append_single_option_line("overhang_totally_speed", "speed_settings_overhang_speed#slow-down-for-overhang");
                 slot_ohs->append_separator();
                 slot_ohs->append_single_option_line("bridge_speed", "speed_settings_overhang_speed#slow-down-for-overhang");
                 slot_ohs->append_single_option_line("internal_bridge_speed", "speed_settings_overhang_speed#slow-down-for-overhang");

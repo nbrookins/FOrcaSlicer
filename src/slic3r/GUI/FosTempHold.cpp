@@ -140,7 +140,7 @@ std::vector<FileSet> parse_sets(const std::string &text, bool skip_first_line, c
                     target = std::atof(w[i].c_str() + 7);
             }
             if (target && head >= 0)
-                out.push_back({*target, {head}});
+                out.push_back({*target, {head}, parked});
         }
     }
     return out;
@@ -184,9 +184,21 @@ struct HeadState
     std::optional<double> hold;           // the user's temperature
     std::optional<double> replaced;       // the print's temperature the hold last replaced
     bool                  restore = false; // the print overwrote the hold; re-apply it
+    double                restore_from = 0.; // the target that triggered `restore`; anything else is re-judged
+    bool                  lag_restore = false; // `restore` is a retry right after a restore (does not extend the window)
+    bool                  parked  = false; // the print parked this head (;cooldown) and has not heated it since
     int                   tries   = 0;
     std::chrono::steady_clock::time_point next_try;
-    std::chrono::steady_clock::time_point restored_at; // last restore sent
+    std::chrono::steady_clock::time_point restored_at; // when the last restore's snapshot was taken
+
+    void schedule(double from, bool lag = false)
+    {
+        restore      = true;
+        restore_from = from;
+        lag_restore  = lag;
+        tries        = 0;
+        next_try     = std::chrono::steady_clock::now();
+    }
 };
 
 void run()
@@ -201,8 +213,9 @@ void run()
     auto reset = [&]() {
         filename.clear();
         prev_pos.reset();
-        heads      = {};
-        was_paused = false;
+        heads          = {};
+        was_paused     = false;
+        fetch_retry_at = {};
     };
 
     while (!g_stop.load()) {
@@ -219,6 +232,7 @@ void run()
             const Gateway::GatewayService::ApiResult snapshot = gateway->get_device();
             if (snapshot.error)
                 continue;
+            const steady_clock::time_point snapshot_time = steady_clock::now();
             const json *data = child(snapshot.value, "data");
             if (data == nullptr)
                 data = &snapshot.value;
@@ -278,11 +292,13 @@ void run()
                         continue;
                     HeadState &hs = heads[h];
                     hs.last       = targets[h];
-                    if (hs.hold && *targets[h] >= kMinActive && std::abs(*targets[h] - *hs.hold) >= kTolerance) {
-                        hs.restore  = true;
-                        hs.tries    = 0;
-                        hs.next_try = steady_clock::now();
-                    }
+                    // Only where the resume put the print's temperature back; a temperature set during the
+                    // pause (e.g. for a new spool) and parked heads are left as they are.
+                    if (hs.hold && !hs.parked && hs.replaced && std::abs(*targets[h] - *hs.replaced) < kTolerance)
+                        hs.schedule(*targets[h]);
+                    else if (hs.hold && std::abs(*targets[h] - *hs.hold) >= kTolerance)
+                        BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " resumed at " << *targets[h]
+                                                   << " C (hold " << *hs.hold << " C not re-applied)";
                 }
             }
 
@@ -326,17 +342,19 @@ void run()
                     // unchanged, or a change that cannot be attributed yet (first poll, gap, file unreadable)
                 } else if (src == Source::Parked) {
                     hs.restore = false; // ooze-prevention standby: leave it until the print heats it again
+                    hs.parked  = true;
                 } else if (src == Source::Print) {
                     if (target >= kMinActive) {
-                        hs.armed = true;
+                        hs.armed  = true;
+                        hs.parked = false;
                         if (hs.hold && std::abs(target - *hs.hold) >= kTolerance) {
                             hs.replaced = target;
-                            hs.restore  = true;
-                            hs.tries    = 0;
-                            hs.next_try = steady_clock::now();
+                            hs.schedule(target);
                         }
-                    } else
-                        hs.restore = false; // parked / cooled by the print: leave it until it heats again
+                    } else {
+                        hs.restore = false; // cooled by the print: leave it until it heats again
+                        hs.parked  = true;
+                    }
                 } else if (hs.hold && std::abs(target - *hs.hold) < kTolerance) {
                     hs.restore = false; // our own restore (or the user re-entering the hold)
                 } else if (hs.hold) {
@@ -346,12 +364,11 @@ void run()
                         hs.hold.reset();
                         hs.restore = false;
                     } else if (hs.replaced && std::abs(target - *hs.replaced) < kTolerance &&
-                               steady_clock::now() - hs.restored_at < seconds(6)) {
+                               snapshot_time - hs.restored_at < seconds(6)) {
                         // Right after a restore: the cache still lags, or the print's second M104 of the
-                        // tool change landed outside this window. Not the user; restore again.
-                        hs.restore  = true;
-                        hs.tries    = 0;
-                        hs.next_try = steady_clock::now();
+                        // tool change landed outside this window. Not the user; restore again (once: a lag
+                        // restore does not extend the window).
+                        hs.schedule(target, true);
                     } else if (hs.replaced && std::abs(target - *hs.replaced) < kTolerance) {
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " set back to the print's " << target << " C, hold released";
                         hs.hold.reset();
@@ -368,16 +385,21 @@ void run()
                                                << " C, holding it for this print";
                 }
 
-                if (hs.hold && hs.restore && std::abs(target - *hs.hold) >= kTolerance && steady_clock::now() >= hs.next_try) {
+                // Only while the head still shows the value that triggered the restore: a later change
+                // (possibly the user's, not yet attributed) is judged first.
+                if (hs.hold && hs.restore && std::abs(target - hs.restore_from) < kTolerance &&
+                    std::abs(target - *hs.hold) >= kTolerance && steady_clock::now() >= hs.next_try) {
                     std::ostringstream script;
                     script << "SET_HEATER_TEMPERATURE HEATER=" << heater_name(h) << " TARGET=" << *hs.hold;
                     const auto result = gateway->request_sync("printer.gcode.script", {{"script", script.str()}}, seconds(5));
                     if (!result.error) {
                         // The print may overwrite this within the same tool change (preheat M104, then
                         // M104 again after T<n>); the next poll then sees that as a change and restores again.
-                        hs.restore      = false;
-                        hs.last         = *hs.hold;
-                        hs.restored_at  = steady_clock::now();
+                        hs.restore = false;
+                        hs.last    = *hs.hold;
+                        if (!hs.lag_restore)
+                            hs.restored_at = snapshot_time;
+                        hs.lag_restore = false;
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: print set head " << h + 1 << " to " << target << " C; restored "
                                                    << *hs.hold << " C";
                     } else if (++hs.tries >= kMaxRetries) {
