@@ -115,15 +115,16 @@ void PrinterWebView::load_url(wxString& url, wxString apikey)
     m_browser->Show();
     WebView::LoadUrl(m_browser, url);
     m_fos_requested_url = url;
-    if (url.find("flutter_web") != wxString::npos) {
+    // Any Device page, including missing_connection.html (shown while no U1 is connected or selected):
+    // the saved printer still needs connecting. Each of these runs once per app start.
 #ifdef __APPLE__
-        StartAutoConnectWhenLanReachable();
+    StartAutoConnectWhenLanReachable();
 #else
+    if (!m_fos_autoconnect_timer.IsRunning())
         m_fos_autoconnect_timer.StartOnce(4000);
 #endif
-        FosTempHold::start(wxGetApp().gateway_service());
-        FosReconnect::start(wxGetApp().gateway_service());
-    }
+    FosTempHold::start(wxGetApp().gateway_service());
+    FosReconnect::start(wxGetApp().gateway_service());
 
     UpdateState();
 }
@@ -427,8 +428,22 @@ void PrinterWebView::AutoConnectSavedDevice()
     }
     ++attempts;
 
-    nlohmann::json params = {{"type", "LAN"}, {"sn", it->sn}, {"ip", it->ip}};
-    BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: connecting " << it->name << " (" << it->ip << "), attempt " << attempts;
+    // DHCP moves the printer; the gateway's discovery knows its current address by serial number.
+    std::string ip = it->ip;
+    const Gateway::GatewayService::ApiResult list = gateway->request_sync("query.device.list", nlohmann::json::object(), std::chrono::seconds(3));
+    if (!list.error && list.value.is_object() && list.value.contains("devices") && list.value["devices"].is_array())
+        for (const nlohmann::json &dev : list.value["devices"])
+            if (dev.is_object() && dev.value("sn", std::string()) == it->sn && dev.value("type", std::string()) == "LAN" &&
+                !dev.value("ip", std::string()).empty()) {
+                if (dev.value("ip", std::string()) != ip)
+                    BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << it->name << " is now at " << dev.value("ip", std::string())
+                                               << " (saved " << ip << ")";
+                ip = dev.value("ip", std::string());
+                break;
+            }
+
+    nlohmann::json params = {{"type", "LAN"}, {"sn", it->sn}, {"ip", ip}};
+    BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: connecting " << it->name << " (" << ip << "), attempt " << attempts;
     const std::string                  name  = it->name;
     std::shared_ptr<std::atomic<bool>> alive = m_fos_alive;
     gateway->request("action.device.connect", params, [this, alive, name](Gateway::GatewayError error, const nlohmann::json &) {

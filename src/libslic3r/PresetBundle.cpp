@@ -125,8 +125,16 @@ void EnsureFilamentColorFieldsAligned(DynamicPrintConfig &config)
     ConfigOptionInts *modes = config.option<ConfigOptionInts>("filament_colour_mode", true);
 
     const size_t oldMultiCount = multiColors->values.size();
-    multiColors->resize(targetCount);
-    modes->resize(targetCount);
+    // resize() grows by copying the first value and throws on an empty vector (2.4.1-era configs
+    // can hold an empty filament_multi_colors / filament_colour_mode).
+    if (multiColors->values.empty())
+        multiColors->values.assign(targetCount, std::string());
+    else
+        multiColors->resize(targetCount);
+    if (modes->values.empty())
+        modes->values.assign(targetCount, 0);
+    else
+        modes->resize(targetCount);
 
     for (size_t i = 0; i < targetCount; ++i)
     {
