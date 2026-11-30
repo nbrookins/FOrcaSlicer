@@ -7,7 +7,7 @@
         {
           "platform": "all",
           "region": "all",
-          "enabled": false
+          "enabled": true
         }
       ]
     }
