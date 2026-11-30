@@ -115,16 +115,18 @@ void PrinterWebView::load_url(wxString& url, wxString apikey)
     m_browser->Show();
     WebView::LoadUrl(m_browser, url);
     m_fos_requested_url = url;
-    // Any Device page, including missing_connection.html (shown while no U1 is connected or selected):
-    // the saved printer still needs connecting. Each of these runs once per app start.
+    // Gateway (U1) pages only: other printers' web UIs (print_host) must not connect the saved U1.
+    // Each of these runs once per app start.
+    if (wxGetApp().is_gateway_url(url) || url.find("/web/flutter_web/") != wxString::npos) {
 #ifdef __APPLE__
-    StartAutoConnectWhenLanReachable();
+        StartAutoConnectWhenLanReachable();
 #else
-    if (!m_fos_autoconnect_timer.IsRunning())
-        m_fos_autoconnect_timer.StartOnce(4000);
+        if (!m_fos_autoconnect_timer.IsRunning())
+            m_fos_autoconnect_timer.StartOnce(4000);
 #endif
-    FosTempHold::start(wxGetApp().gateway_service());
-    FosReconnect::start(wxGetApp().gateway_service());
+        FosTempHold::start(wxGetApp().gateway_service());
+        FosReconnect::start(wxGetApp().gateway_service());
+    }
 
     UpdateState();
 }
@@ -372,7 +374,9 @@ void PrinterWebView::StartAutoConnectWhenLanReachable()
     std::shared_ptr<std::atomic<bool>> alive = m_fos_alive;
     std::thread([this, alive, ips]() {
         using namespace std::chrono;
-        const auto deadline  = steady_clock::now() + minutes(2);
+        // The saved address may simply be vacant after a DHCP move; after a short wait the gateway's
+        // discovered address is tried anyway.
+        const auto deadline  = steady_clock::now() + seconds(20);
         bool       reachable = false;
         while (!reachable && alive->load() && steady_clock::now() < deadline) {
             for (const std::string &ip : ips)
@@ -386,10 +390,9 @@ void PrinterWebView::StartAutoConnectWhenLanReachable()
         wxTheApp->CallAfter([this, alive, reachable]() {
             if (!alive->load())
                 return;
-            if (reachable)
-                AutoConnectSavedDevice();
-            else
-                BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: printer not reachable after 2 minutes; leaving it to the user";
+            if (!reachable)
+                BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: saved address not reachable; asking the gateway where the printer is";
+            AutoConnectSavedDevice();
         });
     }).detach();
 #endif
@@ -404,6 +407,7 @@ void PrinterWebView::AutoConnectSavedDevice()
     // macOS settles its Local Network decision, so a failed connect is retried a few times.
     constexpr int kMaxAttempts = 6;
     static bool   done         = false;
+    static bool   in_flight    = false;
     static int    attempts     = 0;
     if (done)
         return;
@@ -426,42 +430,65 @@ void PrinterWebView::AutoConnectSavedDevice()
         done = true;
         return;
     }
+    // Gateway requests have no timeout of their own; an attempt with no answer after 30 s is abandoned.
+    static std::chrono::steady_clock::time_point in_flight_since;
+    if (in_flight && std::chrono::steady_clock::now() - in_flight_since < std::chrono::seconds(30))
+        return;
+    in_flight       = true;
+    in_flight_since = std::chrono::steady_clock::now();
+    m_fos_autoconnect_timer.StartOnce(31000); // fires only if the gateway never answers
     ++attempts;
 
     // DHCP moves the printer; the gateway's discovery knows its current address by serial number.
-    std::string ip = it->ip;
-    const Gateway::GatewayService::ApiResult list = gateway->request_sync("query.device.list", nlohmann::json::object(), std::chrono::seconds(3));
-    if (!list.error && list.value.is_object() && list.value.contains("devices") && list.value["devices"].is_array())
-        for (const nlohmann::json &dev : list.value["devices"])
-            if (dev.is_object() && dev.value("sn", std::string()) == it->sn && dev.value("type", std::string()) == "LAN" &&
-                !dev.value("ip", std::string()).empty()) {
-                if (dev.value("ip", std::string()) != ip)
-                    BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << it->name << " is now at " << dev.value("ip", std::string())
-                                               << " (saved " << ip << ")";
-                ip = dev.value("ip", std::string());
-                break;
-            }
-
-    nlohmann::json params = {{"type", "LAN"}, {"sn", it->sn}, {"ip", ip}};
-    BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: connecting " << it->name << " (" << ip << "), attempt " << attempts;
-    const std::string                  name  = it->name;
+    // Asked asynchronously: the UI thread must not wait on the gateway.
+    const FosSavedDevice               saved = *it;
     std::shared_ptr<std::atomic<bool>> alive = m_fos_alive;
-    gateway->request("action.device.connect", params, [this, alive, name](Gateway::GatewayError error, const nlohmann::json &) {
-        const bool        failed  = static_cast<bool>(error);
-        const std::string message = failed ? error.message : std::string();
-        wxTheApp->CallAfter([this, alive, name, failed, message]() {
-            if (!alive->load())
+    gateway->request("query.device.list", nlohmann::json::object(), [this, alive, saved, gateway](Gateway::GatewayError error, const nlohmann::json &value) {
+        auto str = [](const nlohmann::json &obj, const char *key) {
+            const auto v = obj.find(key);
+            return v != obj.end() && v->is_string() ? v->get<std::string>() : std::string();
+        };
+        std::string ip = saved.ip;
+        try {
+            const auto devices = !error && value.is_object() ? value.find("devices") : value.end();
+            if (!error && value.is_object() && devices != value.end() && devices->is_array())
+                for (const nlohmann::json &dev : *devices)
+                    if (dev.is_object() && str(dev, "sn") == saved.sn && str(dev, "type") == "LAN" && !str(dev, "ip").empty()) {
+                        ip = str(dev, "ip");
+                        break;
+                    }
+        } catch (const std::exception &e) {
+            BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: bad device list: " << e.what();
+        }
+        wxTheApp->CallAfter([this, alive, saved, ip, gateway]() {
+            if (!alive->load()) {
+                in_flight = false;
                 return;
-            if (!failed) {
-                done = true;
-                BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << name << " connected";
-            } else if (attempts < kMaxAttempts && !wxGetApp().gateway_device_connected()) {
-                BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << name << " failed (" << message << "); retrying in 3 s";
-                m_fos_autoconnect_timer.StartOnce(3000);
-            } else {
-                done = true;
-                BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << name << " failed: " << message << "; leaving it to the user";
             }
+            if (ip != saved.ip)
+                BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << saved.name << " is now at " << ip << " (saved " << saved.ip << ")";
+            BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: connecting " << saved.name << " (" << ip << "), attempt " << attempts;
+            const std::string name = saved.name;
+            gateway->request("action.device.connect", {{"type", "LAN"}, {"sn", saved.sn}, {"ip", ip}},
+                             [this, alive, name](Gateway::GatewayError error, const nlohmann::json &) {
+                const bool        failed  = static_cast<bool>(error);
+                const std::string message = failed ? error.message : std::string();
+                wxTheApp->CallAfter([this, alive, name, failed, message]() {
+                    in_flight = false;
+                    if (!alive->load())
+                        return;
+                    if (!failed) {
+                        done = true;
+                        BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << name << " connected";
+                    } else if (attempts < kMaxAttempts && !wxGetApp().gateway_device_connected()) {
+                        BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << name << " failed (" << message << "); retrying in 3 s";
+                        m_fos_autoconnect_timer.StartOnce(3000);
+                    } else {
+                        done = true;
+                        BOOST_LOG_TRIVIAL(warning) << "[FOS] auto-connect: " << name << " failed: " << message << "; leaving it to the user";
+                    }
+                });
+            });
         });
     });
 }

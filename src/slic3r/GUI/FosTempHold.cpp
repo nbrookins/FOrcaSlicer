@@ -82,6 +82,7 @@ struct FileSet
 {
     double           target;
     std::vector<int> heads;
+    bool             parked = false; // ooze-prevention standby (Orca tags it ";cooldown"): never restored over
 };
 
 // Tool T<n> prints on head extruder_map_table[n] (n itself when the table has no entry for it).
@@ -101,6 +102,7 @@ std::vector<FileSet> parse_sets(const std::string &text, bool skip_first_line, c
     if (skip_first_line)
         std::getline(in, line);
     while (std::getline(in, line)) {
+        const bool parked = line.find("cooldown") != std::string::npos;
         line = line.substr(0, line.find(';'));
         std::istringstream       words(line);
         std::vector<std::string> w;
@@ -124,9 +126,9 @@ std::vector<FileSet> parse_sets(const std::string &text, bool skip_first_line, c
             if (!s)
                 continue;
             if (t)
-                out.push_back({*s, heads_for_tool(*t, map)});
+                out.push_back({*s, heads_for_tool(*t, map), parked});
             else
-                out.push_back({*s, tool ? heads_for_tool(*tool, map) : std::vector<int>{}});
+                out.push_back({*s, tool ? heads_for_tool(*tool, map) : std::vector<int>{}, parked});
         } else if (w[0] == "SET_HEATER_TEMPERATURE") {
             std::optional<double> target;
             int                   head = -1;
@@ -184,6 +186,7 @@ struct HeadState
     bool                  restore = false; // the print overwrote the hold; re-apply it
     int                   tries   = 0;
     std::chrono::steady_clock::time_point next_try;
+    std::chrono::steady_clock::time_point restored_at; // last restore sent
 };
 
 void run()
@@ -193,11 +196,13 @@ void run()
     std::optional<long>           prev_pos;
     std::array<HeadState, kHeads> heads;
     steady_clock::time_point      fetch_retry_at;
+    bool                          was_paused = false;
 
     auto reset = [&]() {
         filename.clear();
         prev_pos.reset();
-        heads = {};
+        heads      = {};
+        was_paused = false;
     };
 
     while (!g_stop.load()) {
@@ -239,16 +244,15 @@ void run()
                 continue;
             const long cur_pos = long(*pos);
             if (name != filename || (prev_pos && cur_pos < *prev_pos)) {
+                if (name == filename)
+                    BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: " << name << " started over, manual head temperatures released";
                 reset();
                 filename = name;
                 BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: watching " << name;
             }
-            if (steady_clock::now() < fetch_retry_at)
-                continue;
             const json *info    = child(*stats, "info");
             const auto  layer   = info != nullptr ? child_number(*info, "current_layer") : std::nullopt;
             const bool  started = layer && *layer >= 1; // the printer's start macros heat heads on their own
-            const bool  printing = state == "printing";  // paused: purges and user tweaks are neither held nor releases
 
             std::array<std::optional<double>, kHeads> targets;
             bool                                      any_change = false;
@@ -259,26 +263,54 @@ void run()
                     any_change = true;
             }
 
-            // What the print itself set between the previous poll and now.
+            // Paused: purges, macros, idle timeouts and user tweaks are neither held, released nor restored
+            // over. On resume the heads are re-baselined and holds put back.
+            if (state != "printing") {
+                was_paused = true;
+                prev_pos   = cur_pos;
+                continue;
+            }
+            if (was_paused) {
+                was_paused = false;
+                any_change = false;
+                for (int h = 0; h < kHeads; ++h) {
+                    if (!targets[h])
+                        continue;
+                    HeadState &hs = heads[h];
+                    hs.last       = targets[h];
+                    if (hs.hold && *targets[h] >= kMinActive && std::abs(*targets[h] - *hs.hold) >= kTolerance) {
+                        hs.restore  = true;
+                        hs.tries    = 0;
+                        hs.next_try = steady_clock::now();
+                    }
+                }
+            }
+
+            // What the print itself set between the previous poll and now. When the file cannot be read
+            // (or is backing off), the change is attributed later: prev_pos and the last targets stay.
             std::optional<std::vector<FileSet>> sets;
+            bool                                deferred = false;
             if (any_change && prev_pos) {
                 const long from = std::max(0L, std::min(*prev_pos, cur_pos) - kSlack);
                 const long to   = std::max(*prev_pos, cur_pos) + kSlack;
                 if (to - from <= kMaxWindow) {
-                    const std::optional<std::string> text = fetch_range(ip, name, from, to);
-                    if (!text) {
-                        // keep prev_pos and the last targets: retried with a wider window
-                        fetch_retry_at = steady_clock::now() + seconds(10);
-                        continue;
+                    std::optional<std::string> text;
+                    if (steady_clock::now() >= fetch_retry_at && (text = fetch_range(ip, name, from, to)))
+                        sets = parse_sets(*text, from > 0, map);
+                    else {
+                        if (steady_clock::now() >= fetch_retry_at)
+                            fetch_retry_at = steady_clock::now() + seconds(10);
+                        deferred = true;
                     }
-                    sets = parse_sets(*text, from > 0, map);
                 }
             }
-            auto print_set = [&](int h, double t) {
+            enum class Source { User, Print, Parked };
+            auto source = [&](int h, double t) {
+                Source out = Source::User;
                 for (const FileSet &s : *sets)
                     if (std::abs(s.target - t) < kTolerance && (s.heads.empty() || std::find(s.heads.begin(), s.heads.end(), h) != s.heads.end()))
-                        return true;
-                return false;
+                        out = s.parked ? Source::Parked : Source::Print;
+                return out;
             };
 
             for (int h = 0; h < kHeads; ++h) {
@@ -287,10 +319,14 @@ void run()
                 HeadState                  &hs       = heads[h];
                 const double                target   = *targets[h];
                 const std::optional<double> previous = hs.last;
-                hs.last                              = target;
-                if (!previous || std::abs(*previous - target) < kTolerance || !sets) {
-                    // unchanged, or a change that cannot be attributed (first poll, too large a gap)
-                } else if (print_set(h, target)) {
+                const Source                src      = sets ? source(h, target) : Source::User;
+                if (!deferred)
+                    hs.last = target;
+                if (deferred || !previous || std::abs(*previous - target) < kTolerance || !sets) {
+                    // unchanged, or a change that cannot be attributed yet (first poll, gap, file unreadable)
+                } else if (src == Source::Parked) {
+                    hs.restore = false; // ooze-prevention standby: leave it until the print heats it again
+                } else if (src == Source::Print) {
                     if (target >= kMinActive) {
                         hs.armed = true;
                         if (hs.hold && std::abs(target - *hs.hold) >= kTolerance) {
@@ -303,14 +339,19 @@ void run()
                         hs.restore = false; // parked / cooled by the print: leave it until it heats again
                 } else if (hs.hold && std::abs(target - *hs.hold) < kTolerance) {
                     hs.restore = false; // our own restore (or the user re-entering the hold)
-                } else if (!printing) {
-                    // paused: leave holds alone
                 } else if (hs.hold) {
                     // Not from the print file: the touchscreen or the Device page.
                     if (target < kMinActive) {
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " set to " << target << " C, hold released";
                         hs.hold.reset();
                         hs.restore = false;
+                    } else if (hs.replaced && std::abs(target - *hs.replaced) < kTolerance &&
+                               steady_clock::now() - hs.restored_at < seconds(6)) {
+                        // Right after a restore: the cache still lags, or the print's second M104 of the
+                        // tool change landed outside this window. Not the user; restore again.
+                        hs.restore  = true;
+                        hs.tries    = 0;
+                        hs.next_try = steady_clock::now();
                     } else if (hs.replaced && std::abs(target - *hs.replaced) < kTolerance) {
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: head " << h + 1 << " set back to the print's " << target << " C, hold released";
                         hs.hold.reset();
@@ -334,8 +375,9 @@ void run()
                     if (!result.error) {
                         // The print may overwrite this within the same tool change (preheat M104, then
                         // M104 again after T<n>); the next poll then sees that as a change and restores again.
-                        hs.restore = false;
-                        hs.last    = *hs.hold;
+                        hs.restore      = false;
+                        hs.last         = *hs.hold;
+                        hs.restored_at  = steady_clock::now();
                         BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: print set head " << h + 1 << " to " << target << " C; restored "
                                                    << *hs.hold << " C";
                     } else if (++hs.tries >= kMaxRetries) {
@@ -345,7 +387,8 @@ void run()
                         hs.next_try = steady_clock::now() + seconds(5);
                 }
             }
-            prev_pos = cur_pos;
+            if (!deferred)
+                prev_pos = cur_pos;
         } catch (const std::exception &e) {
             BOOST_LOG_TRIVIAL(warning) << "[FOS] temp-hold: " << e.what();
         }

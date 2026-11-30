@@ -114,6 +114,17 @@ std::vector<FilamentColor> LoadFilamentColors(const AppConfig &config, const std
     return BuildFilamentColors(colors, multiColors, modes, targetCount);
 }
 
+// filament_colour has no default value, so resize() throws when it is empty.
+void ResizeFilamentColours(ConfigOptionStrings *colours, size_t n)
+{
+    if (colours == nullptr)
+        return;
+    if (colours->values.empty())
+        colours->values.assign(n, "#FFFFFF");
+    else
+        colours->resize(n);
+}
+
 void EnsureFilamentColorFieldsAligned(DynamicPrintConfig &config)
 {
     ConfigOptionStrings *filamentColor = config.option<ConfigOptionStrings>("filament_colour");
@@ -2196,7 +2207,7 @@ void PresetBundle::set_num_filaments(unsigned int n, std::vector<std::string> ne
         filament_presets.resize(n);
     }
     ConfigOptionStrings* filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
-    filament_color->resize(n);
+    ResizeFilamentColours(filament_color, n);
     ams_multi_color_filment.resize(n);
     EnsureFilamentColorFieldsAligned(project_config);
     EnsureFilamentVolumeTypesAligned(project_config, n);
@@ -2245,7 +2256,7 @@ void PresetBundle::set_num_filaments(unsigned int n, std::string new_color)
     }
 
     ConfigOptionStrings* filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
-    filament_color->resize(n);
+    ResizeFilamentColours(filament_color, n);
     ams_multi_color_filment.resize(n);
     EnsureFilamentColorFieldsAligned(project_config);
     EnsureFilamentVolumeTypesAligned(project_config, n);
@@ -2320,7 +2331,7 @@ unsigned int PresetBundle::sync_ams_list(unsigned int &unknowns)
         return 0;
     this->filament_presets = filament_presets;
     ConfigOptionStrings *filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
-    filament_color->resize(filament_presets.size());
+    ResizeFilamentColours(filament_color, filament_presets.size());
     filament_color->values = filament_colors;
     EnsureFilamentColorFieldsAligned(project_config);
     EnsureFilamentVolumeTypesAligned(project_config, filament_presets.size());
