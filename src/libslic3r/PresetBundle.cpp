@@ -113,6 +113,17 @@ std::vector<FilamentColor> LoadFilamentColors(const AppConfig &config, const std
     return BuildFilamentColors(colors, multiColors, modes, targetCount);
 }
 
+// filament_colour has no default value, so resize() throws when the vector is empty.
+void ResizeFilamentColours(ConfigOptionStrings *colours, size_t n)
+{
+    if (colours == nullptr)
+        return;
+    if (colours->values.empty())
+        colours->values.assign(n, "#26A69A");
+    else
+        colours->resize(n);
+}
+
 void EnsureFilamentColorFieldsAligned(DynamicPrintConfig &config)
 {
     ConfigOptionStrings *filamentColor = config.option<ConfigOptionStrings>("filament_colour");
@@ -124,8 +135,16 @@ void EnsureFilamentColorFieldsAligned(DynamicPrintConfig &config)
     ConfigOptionInts *modes = config.option<ConfigOptionInts>("filament_colour_mode", true);
 
     const size_t oldMultiCount = multiColors->values.size();
-    multiColors->resize(targetCount);
-    modes->resize(targetCount);
+    // resize() grows by copying the first value and throws on an empty vector; configs written by
+    // earlier versions can hold an empty filament_multi_colors / filament_colour_mode.
+    if (multiColors->values.empty())
+        multiColors->values.assign(targetCount, std::string());
+    else
+        multiColors->resize(targetCount);
+    if (modes->values.empty())
+        modes->values.assign(targetCount, 0);
+    else
+        modes->resize(targetCount);
 
     for (size_t i = 0; i < targetCount; ++i)
     {
@@ -2164,7 +2183,7 @@ void PresetBundle::set_num_filaments(unsigned int n, std::vector<std::string> ne
         filament_presets.resize(n);
     }
     ConfigOptionStrings* filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
-    filament_color->resize(n);
+    ResizeFilamentColours(filament_color, n);
     ams_multi_color_filment.resize(n);
     EnsureFilamentColorFieldsAligned(project_config);
     EnsureFilamentVolumeTypesAligned(project_config, n);
@@ -2213,7 +2232,7 @@ void PresetBundle::set_num_filaments(unsigned int n, std::string new_color)
     }
 
     ConfigOptionStrings* filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
-    filament_color->resize(n);
+    ResizeFilamentColours(filament_color, n);
     ams_multi_color_filment.resize(n);
     EnsureFilamentColorFieldsAligned(project_config);
     EnsureFilamentVolumeTypesAligned(project_config, n);
@@ -2288,7 +2307,7 @@ unsigned int PresetBundle::sync_ams_list(unsigned int &unknowns)
         return 0;
     this->filament_presets = filament_presets;
     ConfigOptionStrings *filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
-    filament_color->resize(filament_presets.size());
+    ResizeFilamentColours(filament_color, filament_presets.size());
     filament_color->values = filament_colors;
     EnsureFilamentColorFieldsAligned(project_config);
     EnsureFilamentVolumeTypesAligned(project_config, filament_presets.size());
